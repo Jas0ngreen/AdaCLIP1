@@ -51,24 +51,29 @@ class Logger(object):
     def error(self, message):
         self.__console('error', message)
 
+
+def format_metric_line(tag: str, data: dict) -> str:
+    base = (
+        '{:>15} \t\tI-Auroc:{:.2f} \tI-F1:{:.2f} \tI-AP:{:.2f}'.format(
+            tag, data['auroc_im'], data['f1_im'], data['ap_im']
+        )
+    )
+    if 'fpr95_im' in data:
+        base += ' \tI-FPR95:{:.2f}'.format(data['fpr95_im'])
+    base += ' \tP-Auroc:{:.2f}'.format(data['auroc_px'])
+    if 'aupro_px' in data:
+        base += ' \tP-PRO:{:.2f}'.format(data['aupro_px'])
+    base += ' \tP-F1:{:.2f} \tP-AP:{:.2f}'.format(data['f1_px'], data['ap_px'])
+    return base
+
+
 def log_metrics(metrics, logger, tensorboard_logger, epoch):
     def log_single_class(data, tag):
-        logger.info(
-            '{:>15} \t\tI-Auroc:{:.2f} \tI-F1:{:.2f} \tI-AP:{:.2f} \tP-Auroc:{:.2f} \tP-F1:{:.2f} \tP-AP:{:.2f}'.
-            format(tag,
-                   data['auroc_im'],
-                   data['f1_im'],
-                   data['ap_im'],
-                   data['auroc_px'],
-                   data['f1_px'],
-                   data['ap_px'])
-        )
-        # Adding scalar metrics to TensorBoard
-        for metric_name in ['auroc_im', 'f1_im', 'ap_im', 'auroc_px', 'f1_px', 'ap_px']:
-            tensorboard_logger.add_scalar(f'{tag}-{metric_name}', data[metric_name], epoch)
+        logger.info(format_metric_line(tag, data))
+        if tensorboard_logger is not None:
+            for metric_name in ['auroc_im', 'f1_im', 'ap_im', 'fpr95_im', 'auroc_px', 'aupro_px', 'f1_px', 'ap_px']:
+                if metric_name in data:
+                    tensorboard_logger.add_scalar(f'{tag}-{metric_name}', data[metric_name], epoch)
 
     for tag, data in metrics.items():
         log_single_class(data, tag)
-
-
-

@@ -187,3 +187,70 @@ class ConADLoss(nn.Module):
         loss = torch.exp(loss)
 
         return loss
+
+
+class HardNegativeMarginLoss(nn.Module):
+    """Suppresses top-k hardest normal patch false positives and enforces intra-image margin."""
+
+    def __init__(self, k_hard: int = 14, margin: float = 2.0, eps: float = 1e-6):
+        super(HardNegativeMarginLoss, self).__init__()
+        if k_hard < 1:
+            raise ValueError("k_hard must be positive")
+        if margin < 0.0:
+            raise ValueError("margin must be nonnegative")
+        self.k_hard = k_hard
+        self.margin = margin
+        self.eps = eps
+
+    def forward(
+        self,
+        patch_margin: torch.Tensor,
+        gt_mask: torch.Tensor,
+        is_anomaly: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute L_hnm on patch-level calibrated margins.
+
+        Args:
+            patch_margin: (B, L) calibrated logit margins m_cal.
+            gt_mask:      (B, H, W) or (B, 1, H, W) binary pixel mask in {0, 1}.
+            is_anomaly:   (B,) binary image anomaly label in {0, 1}.
+        """
+        with torch.cuda.amp.autocast(enabled=False):
+            margins = patch_margin.float()
+            batch, num_patches = margins.shape
+            side = int(round(num_patches ** 0.5))
+
+            if gt_mask.dim() == 3:
+                mask_4d = gt_mask.unsqueeze(1).float()
+            elif gt_mask.dim() == 4:
+                mask_4d = gt_mask.float()
+            else:
+                raise ValueError(f"Expected 3D or 4D gt_mask, got shape {tuple(gt_mask.shape)}")
+
+            # Use adaptive_max_pool2d so thin/tiny defects (e.g., 2-3 px wide) are never dropped
+            patch_gt = (F.adaptive_max_pool2d(mask_4d, (side, side)).view(batch, num_patches) > 0.5)
+            probs = torch.sigmoid(margins).clamp(min=self.eps, max=1.0 - self.eps)
+            img_labels = (is_anomaly.view(-1) > 0.5)
+
+            losses = []
+            for b in range(batch):
+                neg_mask = ~patch_gt[b]
+                pos_mask = patch_gt[b]
+
+                sample_loss = margins.new_zeros(())
+                if neg_mask.any():
+                    neg_probs = probs[b, neg_mask]
+                    k_neg = min(self.k_hard, int(neg_probs.numel()))
+                    hard_neg_probs = torch.topk(neg_probs, k=k_neg, dim=0).values
+                    sample_loss = sample_loss - torch.log(1.0 - hard_neg_probs + self.eps).mean()
+
+                    if img_labels[b] and pos_mask.any():
+                        neg_margins = margins[b, neg_mask]
+                        hard_neg_margin = torch.topk(neg_margins, k=k_neg, dim=0).values.mean()
+                        pos_margin = margins[b, pos_mask].mean()
+                        sample_loss = sample_loss + F.relu(self.margin - pos_margin + hard_neg_margin)
+
+                losses.append(sample_loss)
+
+            return torch.stack(losses).mean()
+

@@ -4,10 +4,11 @@ import torch.nn.functional as F
 import torchvision.transforms as transforms
 from scipy.ndimage import gaussian_filter
 
-from loss import FocalLoss, BinaryDiceLoss
+from loss import FocalLoss, BinaryDiceLoss, HardNegativeMarginLoss
 from tools import visualization, calculate_metric, calculate_average_metric
 from tools.gate_equivalence import _rng_state, _restore_rng
 from .adaclip import *
+from .peercal import PEERCAL_MODES, mode_uses_hnm_loss
 from .custom_clip import create_model_and_transforms
 
 
@@ -25,6 +26,11 @@ class AdaCLIP_Trainer(nn.Module):
             prompting_branch='VL', prompting_type='SD',
             use_hsf=True, k_clusters=20,
             fusion_mode="add", gate_learning_rate=0.001,
+            peercal_mode="none", peercal_lr=None,
+            peer_excl_radius=2, peer_k_top=10, peer_alpha=0.2,
+            peer_bottleneck_rank=16,
+            hnm_weight=0.5, hnm_k=14, hnm_margin=2.0,
+            aux_layer_weight=0.2, fix_text_layer0=False,
     ):
 
         super(AdaCLIP_Trainer, self).__init__()
@@ -33,14 +39,21 @@ class AdaCLIP_Trainer(nn.Module):
         self.feat_list = feat_list
         self.image_size = image_size
         self.fusion_mode = fusion_mode
+        if peercal_mode not in PEERCAL_MODES:
+            raise ValueError(f"Unsupported peercal_mode: {peercal_mode}")
+        self.peercal_mode = peercal_mode
+        self.hnm_weight = float(hnm_weight)
+        self.aux_layer_weight = float(aux_layer_weight)
         if gate_learning_rate <= 0:
             raise ValueError("gate_learning_rate must be positive.")
         self.gate_learning_rate = gate_learning_rate
+        self.peercal_lr = float(peercal_lr) if peercal_lr is not None else float(learning_rate)
         self.prompting_branch = prompting_branch
         self.prompting_type = prompting_type
 
         self.loss_focal = FocalLoss()
         self.loss_dice = BinaryDiceLoss()
+        self.loss_hnm = HardNegativeMarginLoss(k_hard=hnm_k, margin=hnm_margin)
 
         ########### different model choices
         freeze_clip, _, self.preprocess = create_model_and_transforms(backbone, image_size,
@@ -60,7 +73,13 @@ class AdaCLIP_Trainer(nn.Module):
                                   output_layers=feat_list,
                                   device=device,
                                   image_size=image_size,
-                                  fusion_mode=self.fusion_mode).to(device)
+                                  fusion_mode=self.fusion_mode,
+                                  peercal_mode=self.peercal_mode,
+                                  peer_excl_radius=peer_excl_radius,
+                                  peer_k_top=peer_k_top,
+                                  peer_alpha=peer_alpha,
+                                  peer_bottleneck_rank=peer_bottleneck_rank,
+                                  fix_text_layer0=fix_text_layer0).to(device)
 
         self.transform = transforms.Compose([
             transforms.Resize((image_size, image_size)),
@@ -90,21 +109,29 @@ class AdaCLIP_Trainer(nn.Module):
             "shared_gate_generator",
         ]
 
+        self.peercal_parameter_names = (
+            ["peer_calibrator"] if self.peercal_mode != "none" else []
+        )
+
         self.learnable_paramter_list = (
             self.base_parameter_names
             + self.gate_parameter_names
+            + self.peercal_parameter_names
         )
 
         base_parameters = []
         gate_parameters = []
+        peercal_parameters = []
 
         for name, parameter in self.clip_model.named_parameters():
-            if any(gate_name in name for gate_name in self.gate_parameter_names):
+            if any(pc_name in name for pc_name in self.peercal_parameter_names):
+                peercal_parameters.append(parameter)
+            elif any(gate_name in name for gate_name in self.gate_parameter_names):
                 gate_parameters.append(parameter)
             elif any(base_name in name for base_name in self.base_parameter_names):
                 base_parameters.append(parameter)
 
-        self.params_to_update = base_parameters + gate_parameters
+        self.params_to_update = base_parameters + gate_parameters + peercal_parameters
 
         optimizer_groups = [
             {
@@ -119,6 +146,15 @@ class AdaCLIP_Trainer(nn.Module):
                 {
                     "params": gate_parameters,
                     "lr": self.gate_learning_rate,
+                    "weight_decay": 0.0,
+                }
+            )
+
+        if peercal_parameters:
+            optimizer_groups.append(
+                {
+                    "params": peercal_parameters,
+                    "lr": self.peercal_lr,
                     "weight_decay": 0.0,
                 }
             )
@@ -177,6 +213,46 @@ class AdaCLIP_Trainer(nn.Module):
                 raise ValueError(
                     f"Checkpoint {path} is missing shared gate weights: {missing_gate}"
                 )
+        if self.peercal_mode != "none":
+            missing_pc = [
+                name for name in incompatible.missing_keys
+                if "peer_calibrator" in name
+            ]
+            if missing_pc:
+                raise ValueError(
+                    f"Checkpoint {path} is missing peer_calibrator weights: {missing_pc}. "
+                    "To import a vanilla add baseline into PeerCal (e.g. for Step 0 probe or warm-start), "
+                    "pass --load_peercal_from_baseline."
+                )
+
+    def load_baseline_into_peercal(self, path):
+        """Strictly import an add baseline checkpoint while keeping peer_calibrator initialized."""
+        if self.peercal_mode == "none":
+            raise ValueError("load_baseline_into_peercal requires peercal_mode != 'none'")
+        state = torch.load(path, map_location="cpu")
+        current = self.state_dict()
+        expected = {
+            name for name in current
+            if any(part in name for part in self.base_parameter_names)
+        }
+        missing, unexpected = expected - set(state), set(state) - expected
+        if missing or unexpected:
+            raise ValueError(
+                f"Expected a complete add baseline checkpoint: "
+                f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+            )
+        invalid = [name for name, value in state.items()
+                   if not isinstance(value, torch.Tensor)
+                   or value.shape != current[name].shape
+                   or not torch.isfinite(value).all()]
+        if invalid:
+            raise ValueError(f"Invalid baseline tensor shape/value: {invalid}")
+        self.load_state_dict(state, strict=False)
+        copied = self.state_dict()
+        if any(not torch.equal(value.to(copied[name].dtype), copied[name].detach().cpu())
+               for name, value in state.items()):
+            raise RuntimeError("Baseline checkpoint was not copied exactly into PeerCal model")
+        return len(expected)
 
     def load_baseline_for_shared_gate(self, path):
         """Explicitly import an add checkpoint, without relaxing normal load()."""
@@ -252,12 +328,76 @@ class AdaCLIP_Trainer(nn.Module):
             return {"classification": classification_loss, "segmentation": seg_loss, "total": loss}
         return loss
 
+    def peercal_detection_loss(self, anomaly_map, anomaly_score, items, return_components=False):
+        if not isinstance(anomaly_map, list):
+            anomaly_map = [anomaly_map]
+
+        with torch.cuda.amp.autocast(enabled=False):
+            gt = items['img_mask'].to(self.device).float()
+            if gt.ndim == 4 and gt.shape[1] == 1:
+                gt = gt.squeeze(1)
+            elif gt.ndim != 3:
+                raise ValueError(f"Expected mask [B,1,H,W] or [B,H,W], got {tuple(gt.shape)}")
+            gt = (gt > 0.5).float()
+
+            is_anomaly = (items['anomaly'].to(self.device).float().view(-1) > 0.5).float()
+            pos_sample_mask = (is_anomaly > 0.5) & (gt.view(gt.shape[0], -1).sum(dim=1) > 0)
+
+            classification_loss = self.loss_focal(anomaly_score.float(), is_anomaly.unsqueeze(1))
+
+            def _single_map_loss(am_2ch):
+                am_f = am_2ch.float()
+                focal = self.loss_focal(am_f, gt)
+                dice_neg = self.loss_dice(am_f[:, 0, :, :], 1.0 - gt)
+                if pos_sample_mask.any():
+                    dice_pos = self.loss_dice(am_f[pos_sample_mask, 1, :, :], gt[pos_sample_mask])
+                else:
+                    dice_pos = am_f.new_zeros(())
+                return focal + dice_neg + dice_pos
+
+            fused_seg = _single_map_loss(anomaly_map[0])
+            if len(anomaly_map) > 1 and self.aux_layer_weight > 0.0:
+                aux_seg = torch.stack([_single_map_loss(m) for m in anomaly_map[1:]]).mean()
+                seg_loss = fused_seg + self.aux_layer_weight * aux_seg
+            else:
+                seg_loss = fused_seg
+
+            hnm_loss = classification_loss.new_zeros(())
+            if mode_uses_hnm_loss(self.peercal_mode) and self.hnm_weight > 0.0:
+                pc_out = self.clip_model.last_peercal_outputs
+                if pc_out is None or "fused_patch_margin" not in pc_out:
+                    raise RuntimeError("Missing fused_patch_margin for HardNegativeMarginLoss")
+                hnm_loss = self.loss_hnm(pc_out["fused_patch_margin"], gt, is_anomaly)
+
+            total = classification_loss + seg_loss + self.hnm_weight * hnm_loss
+            if not torch.isfinite(total):
+                raise RuntimeError(
+                    f"Non-finite PeerCal loss: cls={classification_loss.item()}, "
+                    f"seg={seg_loss.item()}, hnm={hnm_loss.item()}"
+                )
+
+        if return_components:
+            return {
+                "classification": classification_loss,
+                "segmentation": seg_loss,
+                "hnm": hnm_loss,
+                "total": total,
+            }
+        return total
+
     def train_one_batch(self, items, gate_override=None):
         image = items['img'].to(self.device)
         cls_name = items['cls_name']
         anomaly_map, anomaly_score = self.clip_model(
             image, cls_name, aggregation=False, gate_override=gate_override
         )
+        if self.peercal_mode != "none":
+            loss = self.peercal_detection_loss(anomaly_map, anomaly_score, items)
+            self.optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            self.optimizer.step()
+            return loss
+
         loss = self.detection_loss(anomaly_map, anomaly_score, items)
 
         self.optimizer.zero_grad()
@@ -473,7 +613,7 @@ class AdaCLIP_Trainer(nn.Module):
 
     @torch.no_grad()
     def evaluation(self, dataloader, obj_list, save_fig, save_fig_dir=None,
-                   collect_gate_stats=False, gate_override=None):
+                   collect_gate_stats=False, gate_override=None, return_raw_results=False):
         self.clip_model.eval()
 
         self.last_gate_statistics = {}
@@ -577,4 +717,6 @@ class AdaCLIP_Trainer(nn.Module):
         if gate_values is not None:
             self.last_gate_statistics = self.summarize_gate_values(gate_values)
 
+        if return_raw_results:
+            return metric_dict, results
         return metric_dict
