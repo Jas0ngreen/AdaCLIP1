@@ -115,6 +115,53 @@ Since we have utilized half-precision (FP16) for training, the training process 
 It is recommended to run the training process multiple times and choose the best model based on performance
 on the validation set as the final model.
 
+### PeerCal-AdaCLIP (Non-Local Peer Residual Calibration & CFRP)
+
+Full design rationale and ablation protocol are documented in [`AdaCLIP_ZSAD_Research_Proposal.md`](./AdaCLIP_ZSAD_Research_Proposal.md).
+
+#### 1. Step 0: Zero-retraining geometry probe on held-out source validation classes
+
+Run on an existing `add` baseline checkpoint without loading any target test set:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python test.py \
+  --diagnose_peercal_probe \
+  --ckt_path ./workspaces/baseline_111/models/0s-pretrained-mvtec-colondb-ViT-L-14-336-SD-VL-D4-L5-HSF-K20-Fadd-W0-S111_epoch_5.pth \
+  --source_data mvtec --source_val_classes carpet metal_nut pill \
+  --save_path ./workspaces/peercal_step0_probe
+```
+
+Outputs `diagnostics/peercal_zero_retrain_probe.json` and `logs/peercal_zero_retrain_probe.txt` comparing `baseline`, `m1_nprc`, `m2_cfrp`, `c1_local`, and `c2_uniform` on identical extracted features (`P-PRO`, `P-AP`, `I-FPR95`, normal-image peak stats, and tiny/medium/large defect buckets).
+
+#### 2. Strict zero-leakage ZSAD training (`m3_full`) & evaluation
+
+Train with category-disjoint `Source-Train / Source-Val` split (`--testing_data` is never loaded during training; batched training `--batch_size 8` or `16` is supported once CPU KMeans `HSF` is replaced by `CFRP`):
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python train.py \
+  --training_data mvtec \
+  --val_split_mode source_holdout \
+  --source_val_classes carpet metal_nut pill \
+  --val_metric aupro_auroc \
+  --peercal_mode m3_full --use_hsf False \
+  --batch_size 8 --epoch 10 --seed 111 \
+  --save_path ./workspaces/peercal_m3_s111
+
+CUDA_VISIBLE_DEVICES=0 python test.py \
+  --ckt_path ./workspaces/peercal_m3_s111/models/*_best.pth \
+  --testing_data visa \
+  --peercal_mode m3_full --use_hsf False --batch_size 8 \
+  --report_size_buckets True \
+  --save_path ./workspaces/peercal_m3_s111
+```
+
+#### 3. Complete ablation & latency benchmark suite + CPU unit tests
+
+```bash
+bash scripts/run_peercal_ablations.sh
+python -m unittest discover -s tests -p 'test_*.py' -v
+```
+
 ### Shared gate experiment
 
 #### Source classification/localization loss diagnosis (no training)

@@ -12,8 +12,8 @@ from pathlib import Path
 
 # Importing from local modules
 from tools import write2csv, setup_paths, setup_seed, log_metrics, Logger
-from dataset import get_data
-from method import AdaCLIP_Trainer
+from dataset import get_data, get_source_split_data
+from method import AdaCLIP_Trainer, PEERCAL_MODES
 
 # TODO 最后代码完成删掉
 #setup_seed(111)
@@ -115,7 +115,28 @@ def train(args):
         k_clusters=args.k_clusters,
         fusion_mode=args.fusion_mode,
         gate_learning_rate=args.gate_learning_rate,
+        peercal_mode=args.peercal_mode,
+        peercal_lr=args.peercal_lr,
+        peer_excl_radius=args.peer_excl_radius,
+        peer_k_top=args.peer_k_top,
+        peer_alpha=args.peer_alpha,
+        peer_bottleneck_rank=args.peer_bottleneck_rank,
+        hnm_weight=args.hnm_weight,
+        hnm_k=args.hnm_k,
+        hnm_margin=args.hnm_margin,
+        aux_layer_weight=args.aux_layer_weight,
+        fix_text_layer0=args.fix_text_layer0,
     ).to(device)
+
+    if args.load_peercal_from_baseline:
+        copied = model.load_baseline_into_peercal(args.load_peercal_from_baseline)
+        logger.info(
+            f'PeerCal warm-start import PASS: {copied} baseline detector tensors copied from '
+            f'{args.load_peercal_from_baseline}.'
+        )
+    elif args.ckt_path:
+        model.load(args.ckt_path)
+        logger.info(f'Loaded checkpoint from: {args.ckt_path}')
 
     if from_baseline:
         count = model.load_baseline_for_shared_gate(args.gate_from_baseline)
@@ -134,23 +155,44 @@ def train(args):
             tensorboard_logger.close()
         return
 
-    train_data_cls_names, train_data, train_data_root = get_data(
-        dataset_type_list=args.training_data,
-        transform=model.preprocess,
-        target_transform=model.transform,
-        training=True)
-
-    train_dataloader = torch.utils.data.DataLoader(train_data, batch_size=batch_size, shuffle=True)
-    if not from_baseline:
-        test_data_cls_names, test_data, test_data_root = get_data(
-            dataset_type_list=args.testing_data,
+    if args.val_split_mode == 'source_holdout':
+        if from_baseline or args.fusion_mode == 'shared_gate':
+            raise ValueError("--val_split_mode source_holdout is for standard / PeerCal training, not shared_gate")
+        split = get_source_split_data(
+            dataset_type_list=args.training_data,
+            val_cls_names=args.source_val_classes,
             transform=model.preprocess,
             target_transform=model.transform,
-            training=False)
-        logger.info('Data Root: training, {:}; testing, {:}'.format(train_data_root, test_data_root))
+        )
+        train_data = split['train_data']
+        test_data = split['val_data']
+        test_data_cls_names = split['val_cls_names']
+        train_dataloader = torch.utils.data.DataLoader(train_data, batch_size=batch_size, shuffle=True)
         test_dataloader = torch.utils.data.DataLoader(test_data, batch_size=batch_size, shuffle=False)
+        logger.info(
+            f'Strict ZSAD Source-Holdout Split: roots={split["roots"]}, '
+            f'train_classes={split["train_cls_names"]} ({len(train_data)} imgs), '
+            f'val_classes={test_data_cls_names} ({len(test_data)} imgs); '
+            '--testing_data is NOT loaded during training.'
+        )
     else:
-        logger.info(f'Data Root: training, {train_data_root}; --testing_data ignored.')
+        train_data_cls_names, train_data, train_data_root = get_data(
+            dataset_type_list=args.training_data,
+            transform=model.preprocess,
+            target_transform=model.transform,
+            training=True)
+
+        train_dataloader = torch.utils.data.DataLoader(train_data, batch_size=batch_size, shuffle=True)
+        if not from_baseline:
+            test_data_cls_names, test_data, test_data_root = get_data(
+                dataset_type_list=args.testing_data,
+                transform=model.preprocess,
+                target_transform=model.transform,
+                training=False)
+            logger.info('Data Root: training, {:}; testing, {:}'.format(train_data_root, test_data_root))
+            test_dataloader = torch.utils.data.DataLoader(test_data, batch_size=batch_size, shuffle=False)
+        else:
+            logger.info(f'Data Root: training, {train_data_root}; --testing_data ignored.')
 
     if args.fusion_mode == "shared_gate":
         # Train both reference paths on the auxiliary data. The gate is bypassed.
@@ -290,16 +332,34 @@ def train(args):
                                 epoch,
                             )
 
-            f1_px = metric_dict['Average']['f1_px']
+            avg_metrics = metric_dict['Average']
+            val_criterion = args.val_metric
+            if val_criterion == 'auto':
+                val_criterion = 'aupro_auroc' if args.val_split_mode == 'source_holdout' else 'f1_px'
+
+            if val_criterion == 'aupro_auroc':
+                cur_val_score = 0.5 * avg_metrics.get('aupro_px', avg_metrics['f1_px']) + 0.5 * avg_metrics['auroc_im']
+            elif val_criterion == 'aupro_px':
+                cur_val_score = avg_metrics['aupro_px']
+            elif val_criterion == 'auroc_im':
+                cur_val_score = avg_metrics['auroc_im']
+            else:
+                cur_val_score = avg_metrics['f1_px']
+
+            logger.info(f'Validation score ({val_criterion}): {cur_val_score:.4f} (best so far: {best_f1:.4f})')
 
             # Save best
-            if f1_px > best_f1:
+            if cur_val_score > best_f1:
                 for k in metric_dict.keys():
                     write2csv(metric_dict[k], test_data_cls_names, k, csv_path)
 
                 ckp_path_best = ckp_path + '_best.pth'
                 model.save(ckp_path_best)
-                best_f1 = f1_px
+                best_f1 = cur_val_score
+
+    final_ckp_path = ckp_path + '_final.pth'
+    model.save(final_ckp_path)
+    tensorboard_logger.close()
 
 
 
@@ -421,10 +481,67 @@ if __name__ == '__main__':
         help="EMA momentum for dynamic prompt centering"
     )
 
+    # PeerCal-AdaCLIP & Strict ZSAD Source-Holdout Validation arguments
+    parser.add_argument(
+        "--peercal_mode",
+        type=str,
+        default="none",
+        choices=list(PEERCAL_MODES),
+        help="PeerCal ablation/control mode (default: 'none' for vanilla AdaCLIP)",
+    )
+    parser.add_argument(
+        "--peercal_lr",
+        type=float,
+        default=None,
+        help="Learning rate for PeerCal parameters (default: same as --learning_rate)",
+    )
+    parser.add_argument("--peer_excl_radius", type=int, default=2,
+                        help="Chebyshev patch exclusion radius r for non-local peer matching (default: 2 -> 5x5)")
+    parser.add_argument("--peer_k_top", type=int, default=10,
+                        help="Top-K calibrated patches in CFRP local peak pooling (default: 10)")
+    parser.add_argument("--peer_alpha", type=float, default=0.2,
+                        help="Blending weight between global CLS and CFRP focused feature (default: 0.2)")
+    parser.add_argument("--peer_bottleneck_rank", type=int, default=16,
+                        help="Rank r for optional m3_lr / c3_lr_nopeer bottleneck controls (default: 16)")
+    parser.add_argument("--hnm_weight", type=float, default=0.5,
+                        help="Weight mu of HardNegativeMarginLoss L_hnm (default: 0.5)")
+    parser.add_argument("--hnm_k", type=int, default=14,
+                        help="Number of hardest normal patches per image in L_hnm (default: 14, ~1%%)")
+    parser.add_argument("--hnm_margin", type=float, default=2.0,
+                        help="Intra-image positive-vs-hard-negative logit margin xi (default: 2.0)")
+    parser.add_argument("--aux_layer_weight", type=float, default=0.2,
+                        help="Auxiliary per-layer segmentation weight in PeerCal modes (default: 0.2)")
+    parser.add_argument("--fix_text_layer0", type=str2bool, default=False,
+                        help="Enable layer-0 prompt injection in text encoder for fresh runs (default: False)")
+    parser.add_argument("--load_peercal_from_baseline", type=str, default="",
+                        help="Optional add-baseline checkpoint path to warm-start PeerCal training")
+    parser.add_argument(
+        "--val_split_mode",
+        type=str,
+        default="target",
+        choices=["target", "source_holdout"],
+        help="Validation protocol: 'source_holdout' (strict zero-leakage ZSAD) or 'target' (legacy)",
+    )
+    parser.add_argument(
+        "--source_val_classes",
+        type=str,
+        nargs="*",
+        default=None,
+        help="Held-out source classes for --val_split_mode source_holdout (auto-selected if omitted)",
+    )
+    parser.add_argument(
+        "--val_metric",
+        type=str,
+        default="auto",
+        choices=["auto", "aupro_auroc", "f1_px", "aupro_px", "auroc_im"],
+        help="Validation checkpoint selection criterion (default: 'auto')",
+    )
+
     args = parser.parse_args()
 
-    if args.batch_size != 1:
-        raise NotImplementedError(
-            "Currently, only batch size of 1 is supported due to unresolved bugs. Please set --batch_size to 1.")
+    if args.batch_size < 1:
+        raise ValueError("--batch_size must be >= 1")
+    if args.batch_size != 1 and (args.fusion_mode == "shared_gate" or args.direct_gate_pilot):
+        raise NotImplementedError("shared_gate / direct_gate_pilot modes require --batch_size 1.")
 
     train(args)

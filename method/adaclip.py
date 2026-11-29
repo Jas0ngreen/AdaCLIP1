@@ -6,6 +6,7 @@ from torch import nn
 from torch.nn import functional as F
 from .clip_model import CLIP
 from .simple_tokenizer import SimpleTokenizer as _Tokenizer
+from .peercal import NonLocalPeerCalibrator, PEERCAL_MODES
 from sklearn.cluster import KMeans
 
 
@@ -36,7 +37,8 @@ class ProjectLayer(nn.Module):
 
 
 class PromptLayer(nn.Module):
-    def __init__(self, channel, length, depth, is_text, prompting_type, enabled=True, fusion_mode="add"):
+    def __init__(self, channel, length, depth, is_text, prompting_type, enabled=True, fusion_mode="add",
+                 fix_text_layer0=False):
         super(PromptLayer, self).__init__()
 
         self.channel = channel
@@ -45,6 +47,7 @@ class PromptLayer(nn.Module):
         self.is_text = is_text
         self.enabled = enabled
         self.fusion_mode = fusion_mode
+        self.fix_text_layer0 = fix_text_layer0
         # self.dynamic_prompts = None
         self.prompting_type = prompting_type
 
@@ -84,6 +87,10 @@ class PromptLayer(nn.Module):
 
         if current_batch_size == 1:
             return prompts.expand(target_batch_size, -1, -1)
+
+        if current_batch_size > 1 and target_batch_size % current_batch_size == 0:
+            repeats = target_batch_size // current_batch_size
+            return prompts.repeat_interleave(repeats, dim=0)
 
         raise ValueError(
             f"Prompt batch size {current_batch_size} cannot be expanded "
@@ -167,7 +174,13 @@ class PromptLayer(nn.Module):
                 )
 
             if indx == 0:  # for the first layer
-                x = x
+                if self.fix_text_layer0 and indx < self.depth:
+                    prefix = x[:1, :, :]
+                    suffix = x[1 + length:, :, :]
+                    textual_context = textual_context.permute(1, 0, 2).to(x.dtype)
+                    x = torch.cat([prefix, textual_context, suffix], dim=0)
+                else:
+                    x = x
             else:
                 if indx < self.depth:  # replace with learnalbe tokens
                     prefix = x[:1, :, :]
@@ -268,8 +281,10 @@ class TextEmbebddingLayer(nn.Module):
 
         return result
 
-    ## TODO: text layeer is not compitable with multiple batches...
     def forward(self, model, texts, device):
+        if len(texts) > 1 and not self.fixed:
+            return self.encode_text_batch(model, texts, device)
+
         text_feature_list = []
 
         for indx, text in enumerate(texts):
@@ -289,6 +304,33 @@ class TextEmbebddingLayer(nn.Module):
         text_features = torch.stack(text_feature_list, dim=0)
         text_features = F.normalize(text_features, dim=1)
 
+        return text_features
+
+    def encode_text_batch(self, model, texts, device):
+        """Batched multi-sample text encoding aligned with repeat_interleave dynamic prompts."""
+        batch_size = len(texts)
+        clean_texts = [t.replace('-', ' ') for t in texts]
+        state_embeddings = []
+
+        for i in range(len(self.prompt_state)):
+            all_sentences = []
+            num_per_sample = len(self.prompt_state[i]) * len(self.prompt_templates)
+            for t_str in clean_texts:
+                prompted_state = [state.format(t_str) for state in self.prompt_state[i]]
+                for s in prompted_state:
+                    for template in self.prompt_templates:
+                        all_sentences.append(template.format(s))
+
+            tokenized = self.tokenize(all_sentences, context_length=77).to(device)
+            raw_emb = model.encode_text(tokenized)  # (B * num_per_sample, C)
+            raw_emb = raw_emb.view(batch_size, num_per_sample, -1)
+            raw_emb = raw_emb / raw_emb.norm(dim=-1, keepdim=True)
+            cls_emb = raw_emb.mean(dim=1)
+            cls_emb = cls_emb / cls_emb.norm(dim=-1, keepdim=True)
+            state_embeddings.append(cls_emb)
+
+        text_features = torch.stack(state_embeddings, dim=2)  # (B, C, 2)
+        text_features = F.normalize(text_features, dim=1)
         return text_features
 
     def encode_text(self, model, text, device):
@@ -454,13 +496,21 @@ class AdaCLIP(nn.Module):
                  prompting_length: int, prompting_depth: int, prompting_branch: str, prompting_type: str,
                  use_hsf: bool, k_clusters: int,
                  output_layers: list, device: str, image_size: int,
-                 fusion_mode: str = "add"):
+                 fusion_mode: str = "add",
+                 peercal_mode: str = "none",
+                 peer_excl_radius: int = 2,
+                 peer_k_top: int = 10,
+                 peer_alpha: float = 0.2,
+                 peer_bottleneck_rank: int = 16,
+                 fix_text_layer0: bool = False):
         super(AdaCLIP, self).__init__()
 
         if fusion_mode not in ("add", "layer_gate", "shared_gate"):
             raise ValueError(
                 f"当前仅支持 add、layer_gate 和 shared_gate，收到：{fusion_mode}"
             )
+        if peercal_mode not in PEERCAL_MODES:
+            raise ValueError(f"Unsupported peercal_mode: {peercal_mode}. Allowed: {PEERCAL_MODES}")
 
         if fusion_mode in ("layer_gate", "shared_gate") and prompting_type != "SD":
             raise ValueError(
@@ -469,6 +519,8 @@ class AdaCLIP(nn.Module):
             )
 
         self.fusion_mode = fusion_mode
+        self.peercal_mode = peercal_mode
+        self.fix_text_layer0 = fix_text_layer0
 
         self.freeze_clip = freeze_clip
 
@@ -516,6 +568,7 @@ class AdaCLIP(nn.Module):
             prompting_type=prompting_type,
             enabled=self.enable_text_prompt,
             fusion_mode=self.fusion_mode,
+            fix_text_layer0=self.fix_text_layer0,
         )
 
         self.visual_prompter = PromptLayer(
@@ -554,6 +607,21 @@ class AdaCLIP(nn.Module):
 
         if self.use_hsf:
             self.HSF = HybridSemanticFusion(k_clusters)
+        else:
+            self.HSF = None
+
+        self.peer_calibrator: Optional[NonLocalPeerCalibrator] = None
+        self.last_peercal_outputs = None
+        if self.peercal_mode != "none":
+            self.peer_calibrator = NonLocalPeerCalibrator(
+                num_layers=len(output_layers),
+                embed_dim=text_channel,
+                mode=self.peercal_mode,
+                excl_radius=peer_excl_radius,
+                k_top=peer_k_top,
+                alpha=peer_alpha,
+                bottleneck_rank=peer_bottleneck_rank,
+            )
 
         self.image_size = image_size
         self.device = device
@@ -737,8 +805,38 @@ class AdaCLIP(nn.Module):
         x = x[torch.arange(x.shape[0]), text.argmax(dim=-1)] @ self.text_projection
         return x
 
-    def visual_text_similarity(self, image_feature, patch_token, text_feature, aggregation):
+    def _upsample_margin_to_prob(self, patch_margin: torch.Tensor) -> torch.Tensor:
+        with torch.cuda.amp.autocast(enabled=False):
+            batch, num_patches = patch_margin.shape
+            side = int(round(num_patches ** 0.5))
+            grid = patch_margin.float().view(batch, 1, side, side)
+            up = F.interpolate(grid, size=self.image_size, mode='bilinear', align_corners=True)
+            return torch.sigmoid(up).clamp(min=1e-6, max=1.0 - 1e-6)
 
+    def visual_text_similarity(self, image_feature, patch_token, text_feature, aggregation):
+        if self.peer_calibrator is not None:
+            out = self.peer_calibrator(
+                image_feature=image_feature,
+                patch_tokens=patch_token,
+                text_feature=text_feature,
+                hsf_module=self.HSF if self.use_hsf else None,
+            )
+            self.last_peercal_outputs = out
+            fused_prob = self._upsample_margin_to_prob(out["fused_patch_margin"])  # (B, 1, H, W)
+            score_abn = out["score_abn"]  # (B,)
+
+            if aggregation:
+                return fused_prob, score_abn
+
+            fused_2ch = torch.cat([1.0 - fused_prob, fused_prob], dim=1)
+            layer_2ch_maps = []
+            for layer_margin in out["layer_patch_margins"]:
+                layer_prob = self._upsample_margin_to_prob(layer_margin)
+                layer_2ch_maps.append(torch.cat([1.0 - layer_prob, layer_prob], dim=1))
+            score_2ch = torch.stack([1.0 - score_abn, score_abn], dim=1)
+            return [fused_2ch] + layer_2ch_maps, score_2ch
+
+        self.last_peercal_outputs = None
         anomaly_maps = []
 
         for layer in range(len(patch_token)):

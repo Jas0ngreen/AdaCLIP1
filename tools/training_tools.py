@@ -37,12 +37,10 @@ def setup_paths(args):
     os.makedirs(tensorboard_root, exist_ok=True)
 
     if args.use_hsf:
-        # prepare model name
         model_name = f'{args.exp_indx}s-pretrained-{training_data_name}-{args.model}-' \
                      f'{args.prompting_type}-{args.prompting_branch}-' \
                      f'D{args.prompting_depth}-L{args.prompting_length}-HSF-K{args.k_clusters}'
     else:
-        # prepare model name
         model_name = f'{args.exp_indx}s-pretrained-{training_data_name}-{args.model}-' \
                      f'{args.prompting_type}-{args.prompting_branch}-' \
                      f'D{args.prompting_depth}-L{args.prompting_length}-WO-HSF'
@@ -66,24 +64,33 @@ def setup_paths(args):
             f'-GW{args.gate_task_weight:g}'
         )
 
+    peercal_mode = getattr(args, 'peercal_mode', 'none')
+    if peercal_mode and peercal_mode != 'none':
+        excl_r = getattr(args, 'peer_excl_radius', 2)
+        hnm_w = getattr(args, 'hnm_weight', 0.5)
+        model_name += f'-PC_{peercal_mode}-R{excl_r}-HNM{hnm_w:g}'
+
+    val_split_mode = getattr(args, 'val_split_mode', 'target')
+    eval_tag = 'srcval' if val_split_mode == 'source_holdout' else str(args.testing_data)
+
     # prepare model path
     ckp_path = os.path.join(model_root, model_name)
 
     # prepare tensorboard dir
-    tensorboard_dir = os.path.join(tensorboard_root, f'{model_name}-{args.testing_data}')
+    tensorboard_dir = os.path.join(tensorboard_root, f'{model_name}-{eval_tag}')
     if os.path.exists(tensorboard_dir):
         import shutil
         shutil.rmtree(tensorboard_dir)
     tensorboard_logger = SummaryWriter(log_dir=tensorboard_dir)
 
     # prepare csv path
-    csv_path = os.path.join(csv_root, f'{model_name}-{args.testing_data}.csv')
+    csv_path = os.path.join(csv_root, f'{model_name}-{eval_tag}.csv')
 
     # prepare image path
-    image_dir = os.path.join(image_root, f'{model_name}-{args.testing_data}')
+    image_dir = os.path.join(image_root, f'{model_name}-{eval_tag}')
     os.makedirs(image_dir, exist_ok=True)
 
     # prepare log path
-    log_path = os.path.join(log_root, f'{model_name}-{args.testing_data}.txt')
+    log_path = os.path.join(log_root, f'{model_name}-{eval_tag}.txt')
 
     return model_name, image_dir, csv_path, log_path, ckp_path, tensorboard_logger

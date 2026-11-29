@@ -12,16 +12,21 @@ from scipy.ndimage import gaussian_filter
 import cv2
 
 # Importing from local modules
-from tools import write2csv, setup_seed, Logger
-from dataset import get_data, dataset_dict
-from method import AdaCLIP_Trainer
+from tools import write2csv, setup_seed, Logger, format_metric_line, calculate_size_bucket_metrics
+from dataset import get_data, get_source_split_data, dataset_dict
+from method import AdaCLIP_Trainer, PEERCAL_MODES
 from PIL import Image
 import numpy as np
 
 setup_seed(111)
 
 def train(args):
-    assert os.path.isfile(args.ckt_path), f"Please check the path of pre-trained model, {args.ckt_path} is not valid."
+    if not args.benchmark_latency:
+        assert os.path.isfile(args.ckt_path), f"Please check the path of pre-trained model, {args.ckt_path} is not valid."
+    peercal_probe = getattr(args, 'diagnose_peercal_probe', False)
+    if peercal_probe:
+        if args.peercal_mode != "none" or args.fusion_mode != "add":
+            raise ValueError("--diagnose_peercal_probe loads a standard add baseline (--peercal_mode none, --fusion_mode add)")
     contribution = getattr(args, 'diagnose_prompt_contribution', False)
     if contribution:
         from tools.prompt_contribution_diagnostics import validate_args
@@ -74,7 +79,13 @@ def train(args):
     save_fig = args.save_fig
 
     # Logger
-    if contribution:
+    if peercal_probe:
+        os.makedirs(os.path.join(args.save_path, 'logs'), exist_ok=True)
+        logger = Logger(os.path.join(args.save_path, 'logs', 'peercal_zero_retrain_probe.txt'))
+    elif args.benchmark_latency:
+        os.makedirs(os.path.join(args.save_path, 'logs'), exist_ok=True)
+        logger = Logger(os.path.join(args.save_path, 'logs', f'latency_bench_{args.peercal_mode}_bs{batch_size}.txt'))
+    elif contribution:
         os.makedirs(os.path.join(args.save_path, 'logs'), exist_ok=True)
         logger = Logger(os.path.join(args.save_path, 'logs', 'source_prompt_contribution.txt'))
     elif args.diagnose_source_losses:
@@ -121,11 +132,48 @@ def train(args):
         use_hsf=args.use_hsf,
         k_clusters=args.k_clusters,
         fusion_mode=args.fusion_mode,
+        peercal_mode=args.peercal_mode,
+        peer_excl_radius=args.peer_excl_radius,
+        peer_k_top=args.peer_k_top,
+        peer_alpha=args.peer_alpha,
+        peer_bottleneck_rank=args.peer_bottleneck_rank,
+        fix_text_layer0=args.fix_text_layer0,
     ).to(device)
+
+    if args.benchmark_latency:
+        if args.ckt_path and os.path.isfile(args.ckt_path):
+            if args.load_peercal_from_baseline:
+                model.load_baseline_into_peercal(args.ckt_path)
+            else:
+                model.load(args.ckt_path)
+        from tools.benchmark_latency import run_latency_benchmark
+        bench_json = os.path.join(
+            args.save_path, 'diagnostics', f'latency_{args.peercal_mode}_bs{batch_size}.json'
+        )
+        run_latency_benchmark(
+            model,
+            batch_size=batch_size,
+            image_size=image_size,
+            class_name=args.class_name,
+            warmup=args.bench_warmup,
+            iters=args.bench_iters,
+            save_json_path=bench_json,
+            logger=logger,
+        )
+        return
+
+    if peercal_probe:
+        model.load(args.ckt_path, require_complete=True)
+        from tools.peercal_probe import run_peercal_zero_retrain_probe
+        run_peercal_zero_retrain_probe(model, args, logger, get_source_split_data)
+        return
 
     if args.load_baseline:
         count = model.load_baseline_for_shared_gate(args.ckt_path)
         logger.info(f'Baseline import PASS: {count} detector tensors copied exactly; gate is untrained.')
+    elif args.load_peercal_from_baseline:
+        count = model.load_baseline_into_peercal(args.ckt_path)
+        logger.info(f'PeerCal baseline import PASS: {count} detector tensors copied; calibrator at init.')
     else:
         model.load(args.ckt_path)
     if args.gate_override is not None:
@@ -166,7 +214,11 @@ def train(args):
         csv_root = os.path.join(save_root, 'csvs')
         image_root = os.path.join(save_root, 'images')
         suffix = ''
-        if args.fusion_mode == "shared_gate":
+        if args.peercal_mode != "none":
+            suffix = f'_peercal_{args.peercal_mode}'
+            if args.load_peercal_from_baseline:
+                suffix = '_baseline' + suffix
+        elif args.fusion_mode == "shared_gate":
             gate_label = (
                 "learned" if args.gate_override is None
                 else f"fixed_{args.gate_override:g}"
@@ -204,29 +256,34 @@ def train(args):
         test_dataloader = torch.utils.data.DataLoader(test_data, batch_size=batch_size, shuffle=False)
         save_fig_flag = save_fig
 
-        metric_dict = model.evaluation(
+        need_buckets = bool(args.report_size_buckets or args.peercal_mode != "none")
+        eval_out = model.evaluation(
             test_dataloader,
             test_data_cls_names,
             save_fig_flag,
             image_dir,
             gate_override=args.gate_override,
+            return_raw_results=need_buckets,
         )
+        if need_buckets:
+            metric_dict, raw_results = eval_out
+        else:
+            metric_dict, raw_results = eval_out, None
 
         for tag, data in metric_dict.items():
-            logger.info(
-                '{:>15} \t\tI-Auroc:{:.2f} \tI-F1:{:.2f} \tI-AP:{:.2f} \tP-Auroc:{:.2f} \tP-F1:{:.2f} \tP-AP:{:.2f}'.
-                    format(tag,
-                           data['auroc_im'],
-                           data['f1_im'],
-                           data['ap_im'],
-                           data['auroc_px'],
-                           data['f1_px'],
-                           data['ap_px'])
-            )
-
+            logger.info(format_metric_line(tag, data))
 
         for k in metric_dict.keys():
             write2csv(metric_dict[k], test_data_cls_names, k, csv_path)
+
+        if need_buckets and raw_results is not None:
+            bucket_summary = calculate_size_bucket_metrics(raw_results)
+            diag_dir = os.path.join(save_root, 'diagnostics')
+            os.makedirs(diag_dir, exist_ok=True)
+            bucket_path = os.path.join(diag_dir, f'{args.testing_data}{suffix}_size_buckets.json')
+            with open(bucket_path, 'w', encoding='utf8') as f:
+                json.dump(bucket_summary, f, indent=2, ensure_ascii=False)
+            logger.info(f'Size-bucket & normal-peak diagnostics saved to: {bucket_path}')
 
     elif args.testing_model == 'image':
         assert os.path.isfile(args.image_path), f"Please verify the input image path: {args.image_path}"
@@ -337,8 +394,8 @@ if __name__ == '__main__':
     parser.add_argument("--source_reference_report", default=None,
                         help="Previous source_gate_losses.json to verify identical configuration and sampled images")
     parser.add_argument(
-        "--source_data", nargs='+', choices=['mvtec', 'colondb'], default=['mvtec', 'colondb'],
-        help="Training-source datasets for loss diagnosis (never --testing_data)",
+        "--source_data", nargs='+', choices=list(dataset_dict.keys()), default=['mvtec', 'colondb'],
+        help="Training-source datasets for source loss diagnosis or PeerCal probe (never --testing_data)",
     )
     parser.add_argument("--source_samples_per_group", type=int, default=2,
                         help="Sample at most N images per source/class/label group")
@@ -357,10 +414,50 @@ if __name__ == '__main__':
         help="For shared_gate, use a fixed weight in [0, 1] instead of the learned gate",
     )
 
+    # PeerCal-AdaCLIP evaluation, Step 0 probe, and latency benchmark arguments
+    parser.add_argument(
+        "--peercal_mode", type=str, default="none", choices=list(PEERCAL_MODES),
+        help="PeerCal mode for checkpoint evaluation (default: 'none')",
+    )
+    parser.add_argument("--peer_excl_radius", type=int, default=2)
+    parser.add_argument("--peer_k_top", type=int, default=10)
+    parser.add_argument("--peer_alpha", type=float, default=0.2)
+    parser.add_argument("--peer_bottleneck_rank", type=int, default=16)
+    parser.add_argument("--fix_text_layer0", type=str2bool, default=False)
+    parser.add_argument(
+        "--load_peercal_from_baseline", action="store_true",
+        help="Import a vanilla add checkpoint into a PeerCal model without trained calibrator weights",
+    )
+    parser.add_argument(
+        "--diagnose_peercal_probe", action="store_true",
+        help="Step 0: Zero-retraining PeerCal geometry probe on Source-Val classes only",
+    )
+    parser.add_argument(
+        "--source_val_classes", type=str, nargs="*", default=None,
+        help="Held-out source classes for --diagnose_peercal_probe (auto-selected if omitted)",
+    )
+    parser.add_argument("--probe_beta", type=float, default=20.0)
+    parser.add_argument("--probe_gamma", type=float, default=1.0)
+    parser.add_argument("--probe_lambda", type=float, default=0.5)
+    parser.add_argument("--probe_kappa", type=float, default=2.0)
+    parser.add_argument(
+        "--report_size_buckets", type=str2bool, default=False,
+        help="Write tiny/medium/large defect bucket & normal-peak JSON diagnostics",
+    )
+    parser.add_argument(
+        "--benchmark_latency", action="store_true",
+        help="Run CUDA Event end-to-end latency and peak memory benchmark",
+    )
+    parser.add_argument("--bench_warmup", type=int, default=50)
+    parser.add_argument("--bench_iters", type=int, default=500)
+
     args = parser.parse_args()
 
-    if args.batch_size != 1:
-        raise NotImplementedError(
-            "Currently, only batch size of 1 is supported due to unresolved bugs. Please set --batch_size to 1.")
+    if args.batch_size < 1:
+        raise ValueError("--batch_size must be >= 1")
+    if args.batch_size != 1 and (
+        args.check_gate_equivalence or args.diagnose_source_losses or args.diagnose_prompt_contribution
+    ):
+        raise NotImplementedError("Gate diagnostics require --batch_size 1.")
 
     train(args)
