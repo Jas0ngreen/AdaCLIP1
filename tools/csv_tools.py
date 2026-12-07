@@ -19,7 +19,10 @@ def write2csv(results:dict, total_classes, cur_class,  csv_path):
 
         df_all.to_csv(csv_path, header=True, float_format='%.2f')
 
-    df = pd.read_csv(csv_path, index_col=0)
+    # Preserve class IDs such as BTAD "01" instead of coercing them to integers.
+    df = pd.read_csv(csv_path, dtype=str)
+    df = df.set_index(df.columns[0])
+    df.index.name = None
 
     for k in keys:
         df.loc[f'{cur_class}', k] = results[k]

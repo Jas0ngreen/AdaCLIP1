@@ -227,6 +227,9 @@ def train(args):
         test_dataloader = torch.utils.data.DataLoader(test_data, batch_size=batch_size, shuffle=False)
         save_fig_flag = save_fig
 
+        logger.info("P-AUPRO protocol: FPR<=0.3, area normalized by 0.3, "
+                    "8-connected GT regions weighted equally, exact score thresholds, "
+                    "category macro average, undefined categories excluded.")
         metric_dict = model.evaluation(
             test_dataloader,
             test_data_cls_names,
@@ -237,14 +240,15 @@ def train(args):
 
         for tag, data in metric_dict.items():
             logger.info(
-                '{:>15} \t\tI-Auroc:{:.2f} \tI-F1:{:.2f} \tI-AP:{:.2f} \tP-Auroc:{:.2f} \tP-F1:{:.2f} \tP-AP:{:.2f}'.
+                '{:>15} \t\tI-Auroc:{:.2f} \tI-F1:{:.2f} \tI-AP:{:.2f} \tP-Auroc:{:.2f} \tP-F1:{:.2f} \tP-AP:{:.2f} \tP-AUPRO@0.3:{:.2f}'.
                     format(tag,
                            data['auroc_im'],
                            data['f1_im'],
                            data['ap_im'],
                            data['auroc_px'],
                            data['f1_px'],
-                           data['ap_px'])
+                           data['ap_px'],
+                           data['aupro_px'])
             )
 
 
