@@ -324,8 +324,7 @@ class HybridSemanticFusion(nn.Module):
         self.n_aggregate_patch_tokens = k_clusters * 5
         self.cluster_performer = KMeans(n_clusters=self.k_clusters, n_init="auto")
 
-    # @torch.no_grad()
-    def forward(self, patch_tokens: list, anomaly_maps: list):
+    def select_tokens(self, patch_tokens: list, anomaly_maps: list):
         anomaly_map = torch.mean(torch.stack(anomaly_maps, dim=1), dim=1)
         anomaly_map = torch.softmax(anomaly_map, dim=2)[:, :, 1]  # B, L
 
@@ -338,7 +337,13 @@ class HybridSemanticFusion(nn.Module):
                 gather(dim=1, index=top_k_indices.unsqueeze(-1).
                        expand(-1, -1, patch_tokens[layer].shape[-1]))
             selected_abnormal_tokens.append(selected_tokens)
+        return selected_abnormal_tokens
 
+    # @torch.no_grad()
+    def forward(self, patch_tokens: list, anomaly_maps: list):
+        return self.aggregate_clusters(self.select_tokens(patch_tokens, anomaly_maps))
+
+    def aggregate_clusters(self, selected_abnormal_tokens):
         # use kmeans to extract these centriods
         # Stack the data_preprocess
         stacked_data = torch.cat(selected_abnormal_tokens, dim=2)
