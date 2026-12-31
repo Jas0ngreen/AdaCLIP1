@@ -74,7 +74,7 @@ def main():
     from scipy.ndimage import gaussian_filter
     from dataset import get_data
     from method import AdaCLIP_Trainer
-    from method.text_prototype import prototype_baseline_signature
+    from method.text_prototype import DEFAULT_LOCAL_KERNEL_SIZE, prototype_baseline_signature
     from tools import setup_seed
 
     if not torch.cuda.is_available():
@@ -113,8 +113,11 @@ def main():
     trainer.load(args.ckt_path, require_complete=True)
     adapters = {"baseline": None}
     for mode in MODES[1:]:
-        adapter = trainer.attach_text_prototypes(mode)
-        adapter.load_state_dict(checkpoints[mode]["state_dict"], strict=True)
+        checkpoint = checkpoints[mode]
+        adapter = trainer.attach_text_prototypes(
+            mode, checkpoint.get("local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE),
+        )
+        adapter.load_state_dict(checkpoint["state_dict"], strict=True)
         adapter.requires_grad_(False)
         adapter.eval()
         adapters[mode] = adapter

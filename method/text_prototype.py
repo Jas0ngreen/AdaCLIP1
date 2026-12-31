@@ -7,16 +7,34 @@ from torch.nn import functional as F
 
 
 PROTOTYPE_MODES = ("single", "uniform", "image", "patch", "local")
+DEFAULT_LOCAL_KERNEL_SIZE = 3
+LOCAL_KERNEL_SIZES = (3, 5, 7)
+
+
+def validate_local_kernel_size(mode, local_kernel_size):
+    if type(local_kernel_size) is not int or local_kernel_size not in LOCAL_KERNEL_SIZES:
+        raise ValueError(f"Local prototype kernel size must be one of {LOCAL_KERNEL_SIZES}")
+    if local_kernel_size != DEFAULT_LOCAL_KERNEL_SIZE and mode != "local":
+        raise ValueError("--prototype_local_kernel_size requires --prototype_mode local")
+
+
+def prototype_variant(mode, local_kernel_size):
+    validate_local_kernel_size(mode, local_kernel_size)
+    if local_kernel_size == DEFAULT_LOCAL_KERNEL_SIZE:
+        return mode
+    return f"{mode}_k{local_kernel_size}"
 
 
 class TextPrototypeAdapter(nn.Module):
     """Apply spatially routed residuals to the abnormal text match."""
 
-    def __init__(self, dimension, mode):
+    def __init__(self, dimension, mode, local_kernel_size=DEFAULT_LOCAL_KERNEL_SIZE):
         super().__init__()
         if mode not in PROTOTYPE_MODES:
             raise ValueError(f"Unknown prototype mode: {mode}")
+        validate_local_kernel_size(mode, local_kernel_size)
         self.mode = mode
+        self.local_kernel_size = local_kernel_size
         count = 1 if mode == "single" else 3
         self.down = nn.ModuleList(nn.Linear(dimension, 8, bias=False) for _ in range(count))
         self.up = nn.ModuleList(nn.Linear(8, dimension, bias=False) for _ in range(count))
@@ -55,7 +73,10 @@ class TextPrototypeAdapter(nn.Module):
                         batch, count, dimension = patches.shape
                         side = math.isqrt(count)
                         grid = patches.transpose(1, 2).reshape(batch, dimension, side, side)
-                        neighborhood = F.avg_pool2d(grid, 3, stride=1, padding=1, count_include_pad=False)
+                        neighborhood = F.avg_pool2d(
+                            grid, self.local_kernel_size, stride=1,
+                            padding=self.local_kernel_size // 2, count_include_pad=False,
+                        )
                         difference = patches - neighborhood.flatten(2).transpose(1, 2)
                     weights = self._route(patches, difference)
 

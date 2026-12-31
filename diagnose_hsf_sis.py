@@ -225,7 +225,7 @@ def main():
         raise RuntimeError("HSF diagnostics require the CUDA evaluation environment")
 
     from method import AdaCLIP_Trainer
-    from method.text_prototype import prototype_baseline_signature
+    from method.text_prototype import DEFAULT_LOCAL_KERNEL_SIZE, prototype_baseline_signature
     from tools import setup_seed
 
     signature = prototype_baseline_signature(args)
@@ -238,7 +238,7 @@ def main():
             raise ValueError(f"Prototype mode/baseline configuration mismatch: {path}")
         if any(not torch.isfinite(value).all() for value in checkpoint["state_dict"].values()):
             raise ValueError(f"Non-finite prototype parameters: {path}")
-        checkpoints[mode] = checkpoint["state_dict"]
+        checkpoints[mode] = checkpoint
         checkpoint_paths[mode] = str(path.resolve())
 
     setup_seed(args.seed)
@@ -255,9 +255,11 @@ def main():
     ).to(device)
     trainer.load(args.ckt_path, require_complete=True)
     adapters = {}
-    for mode, state in checkpoints.items():
-        adapter = trainer.attach_text_prototypes(mode)
-        adapter.load_state_dict(state, strict=True)
+    for mode, checkpoint in checkpoints.items():
+        adapter = trainer.attach_text_prototypes(
+            mode, checkpoint.get("local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE),
+        )
+        adapter.load_state_dict(checkpoint["state_dict"], strict=True)
         adapters[mode] = adapter.eval().requires_grad_(False)
     trainer.clip_model.text_prototype_adapter = None
     trainer.eval().requires_grad_(False)

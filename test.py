@@ -15,7 +15,9 @@ import cv2
 from tools import write2csv, setup_seed, Logger
 from dataset import get_data, dataset_dict
 from method import AdaCLIP_Trainer
-from method.text_prototype import PROTOTYPE_MODES, prototype_baseline_signature
+from method.text_prototype import (
+    DEFAULT_LOCAL_KERNEL_SIZE, PROTOTYPE_MODES, prototype_baseline_signature, prototype_variant,
+)
 from PIL import Image
 import numpy as np
 
@@ -34,6 +36,8 @@ def train(args):
         prototype = torch.load(prototype_path, map_location="cpu")
         if prototype["mode"] not in PROTOTYPE_MODES:
             raise ValueError("Invalid text prototype mode in checkpoint")
+        local_kernel_size = prototype.get("local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE)
+        variant = prototype_variant(prototype["mode"], local_kernel_size)
         if prototype["baseline"] != prototype_baseline_signature(args):
             raise ValueError("Text prototype checkpoint requires the same baseline file and detector settings used for training")
     if contribution:
@@ -90,7 +94,9 @@ def train(args):
     if prototype is not None:
         os.makedirs(os.path.join(args.save_path, "logs"), exist_ok=True)
         logger = Logger(os.path.join(args.save_path, "logs",
-                                     f"{args.testing_data}_text_prototype_{prototype['mode']}.txt"))
+                                     f"{args.testing_data}_text_prototype_{variant}.txt"))
+        if prototype["mode"] == "local":
+            logger.info(f"Text prototype local kernel size: {local_kernel_size}")
     elif contribution:
         os.makedirs(os.path.join(args.save_path, 'logs'), exist_ok=True)
         logger = Logger(os.path.join(args.save_path, 'logs', 'source_prompt_contribution.txt'))
@@ -142,7 +148,7 @@ def train(args):
 
     if prototype is not None:
         model.load(args.ckt_path, require_complete=True)
-        adapter = model.attach_text_prototypes(prototype["mode"])
+        adapter = model.attach_text_prototypes(prototype["mode"], local_kernel_size)
         adapter.load_state_dict(prototype["state_dict"])
     elif args.load_baseline:
         count = model.load_baseline_for_shared_gate(args.ckt_path)
@@ -188,7 +194,7 @@ def train(args):
         image_root = os.path.join(save_root, 'images')
         suffix = ''
         if prototype is not None:
-            suffix = f"_text_prototype_{prototype['mode']}"
+            suffix = f"_text_prototype_{variant}"
         elif args.fusion_mode == "shared_gate":
             gate_label = (
                 "learned" if args.gate_override is None
@@ -297,7 +303,7 @@ if __name__ == '__main__':
                         help="Path to the pre-trained model (default: weights/pretrained_mvtec_colondb.pth)")
 
     parser.add_argument("--prototype_checkpoint",
-                        help="Text prototype weights trained from the baseline in --ckt_path")
+                        help="Text prototype checkpoint for --ckt_path, including the local neighborhood size")
     parser.add_argument("--testing_model", type=str, default="dataset", choices=["dataset", "image"],
                         help="Model for testing (default: 'dataset')")
 

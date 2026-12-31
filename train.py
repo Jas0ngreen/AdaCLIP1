@@ -15,7 +15,10 @@ from pathlib import Path
 from tools import write2csv, setup_paths, setup_seed, log_metrics, Logger
 from dataset import get_data
 from method import AdaCLIP_Trainer
-from method.text_prototype import PROTOTYPE_MODES, prototype_baseline_signature
+from method.text_prototype import (
+    DEFAULT_LOCAL_KERNEL_SIZE, LOCAL_KERNEL_SIZES, PROTOTYPE_MODES,
+    prototype_baseline_signature, prototype_variant,
+)
 
 # TODO 最后代码完成删掉
 #setup_seed(111)
@@ -52,7 +55,9 @@ def train_text_prototypes(model, args, run_dir, logger):
     model.load(args.ckt_path, require_complete=True)
     model.requires_grad_(False)
     frozen = [(parameter, parameter._version) for parameter in model.parameters()]
-    adapter = model.attach_text_prototypes(args.prototype_mode)
+    adapter = model.attach_text_prototypes(
+        args.prototype_mode, getattr(args, "prototype_local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE),
+    )
     optimizer = torch.optim.AdamW(adapter.parameters(), lr=args.learning_rate, weight_decay=0.0)
     count = sum(parameter.numel() for parameter in adapter.parameters())
     logger.info(f"Training {count} text prototype parameters on source data")
@@ -75,7 +80,10 @@ def train_text_prototypes(model, args, run_dir, logger):
                     f"segmentation={task:.6f} normal_penalty={normal:.6f}, frozen parameters verified")
 
     checkpoint = run_dir / "text_prototype_final.pth"
-    torch.save({"mode": adapter.mode, "baseline": signature, "state_dict": adapter.state_dict()}, checkpoint)
+    torch.save({
+        "mode": adapter.mode, "local_kernel_size": adapter.local_kernel_size,
+        "baseline": signature, "state_dict": adapter.state_dict(),
+    }, checkpoint)
     logger.info(f"Text prototype checkpoint: {checkpoint}")
 
 
@@ -102,6 +110,8 @@ def train(args):
             raise ValueError("--gate_task_weight must be nonnegative")
     setup_seed(args.seed)
     prototype_mode = getattr(args, "prototype_mode", None)
+    local_kernel_size = getattr(args, "prototype_local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE)
+    variant = prototype_variant(prototype_mode, local_kernel_size)
     if prototype_mode:
         if args.fusion_mode != "add" or args.batch_size != 1 or args.static_warmup_epochs != 0:
             raise ValueError("Text prototype training requires add fusion, batch size 1 and no prompt warm-up")
@@ -123,7 +133,7 @@ def train(args):
 
     # Set up paths
     if prototype_mode:
-        run_dir = Path(args.save_path) / f"text_prototype_{prototype_mode}_s{args.seed}"
+        run_dir = Path(args.save_path) / f"text_prototype_{variant}_s{args.seed}"
         run_dir.mkdir(parents=True, exist_ok=False)
         log_path = str(run_dir / "train.txt")
         model_name = run_dir.name
@@ -380,6 +390,9 @@ if __name__ == '__main__':
     parser.add_argument("--ckt_path", type=str, default='', help="Path to the pre-trained model (default: '')")
     parser.add_argument("--prototype_mode", choices=PROTOTYPE_MODES,
                         help="Train just a text prototype adapter from the add baseline in --ckt_path")
+    parser.add_argument("--prototype_local_kernel_size", type=int, choices=LOCAL_KERNEL_SIZES,
+                        default=DEFAULT_LOCAL_KERNEL_SIZE,
+                        help="Neighborhood size in patches for local prototype routing (default: 3)")
     parser.add_argument("--prototype_normal_weight", type=float, default=0.0,
                         help="Weight of the source normal-pixel one-sided penalty")
 
