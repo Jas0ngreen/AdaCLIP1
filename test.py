@@ -27,6 +27,9 @@ def train(args):
     assert os.path.isfile(args.ckt_path), f"Please check the path of pre-trained model, {args.ckt_path} is not valid."
     contribution = getattr(args, 'diagnose_prompt_contribution', False)
     prototype_path = getattr(args, "prototype_checkpoint", None)
+    mean_patch_routing = getattr(args, "prototype_mean_routing", False)
+    if mean_patch_routing and not prototype_path:
+        raise ValueError("--prototype_mean_routing requires a local --prototype_checkpoint")
     prototype = None
     if prototype_path:
         if (args.fusion_mode != "add" or args.load_baseline or args.gate_override is not None
@@ -38,6 +41,10 @@ def train(args):
             raise ValueError("Invalid text prototype mode in checkpoint")
         prototype_options = prototype_checkpoint_options(prototype)
         variant = prototype_variant(prototype["mode"], **prototype_options)
+        if mean_patch_routing:
+            if prototype["mode"] != "local":
+                raise ValueError("--prototype_mean_routing requires a local --prototype_checkpoint")
+            variant = f"{variant}_mean_routing"
         if prototype["baseline"] != prototype_baseline_signature(args):
             raise ValueError("Text prototype checkpoint requires the same baseline file and detector settings used for training")
     if contribution:
@@ -151,6 +158,7 @@ def train(args):
         model.load(args.ckt_path, require_complete=True)
         adapter = model.attach_text_prototypes(prototype["mode"], **prototype_options)
         adapter.load_state_dict(prototype["state_dict"])
+        adapter.mean_patch_routing = mean_patch_routing
     elif args.load_baseline:
         count = model.load_baseline_for_shared_gate(args.ckt_path)
         logger.info(f'Baseline import PASS: {count} detector tensors copied exactly; gate is untrained.')
@@ -305,6 +313,8 @@ if __name__ == '__main__':
 
     parser.add_argument("--prototype_checkpoint",
                         help="Text prototype checkpoint trained from the baseline in --ckt_path")
+    parser.add_argument("--prototype_mean_routing", action="store_true",
+                        help="For local prototypes, average routing probabilities across patches per image and layer")
     parser.add_argument("--testing_model", type=str, default="dataset", choices=["dataset", "image"],
                         help="Model for testing (default: 'dataset')")
 

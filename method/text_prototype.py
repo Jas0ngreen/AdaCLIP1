@@ -53,6 +53,7 @@ class TextPrototypeAdapter(nn.Module):
         self.mode = mode
         self.local_kernel_size = local_kernel_size
         self.local_residual_count = local_residual_count
+        self.mean_patch_routing = False
         if mode == "local":
             count = local_residual_count
         else:
@@ -100,6 +101,9 @@ class TextPrototypeAdapter(nn.Module):
                         )
                         difference = patches - neighborhood.flatten(2).transpose(1, 2)
                     weights = self._route(patches, difference)
+                    if self.mean_patch_routing:
+                        # Each image and feature layer keeps its own mean routing probabilities.
+                        weights = weights.mean(dim=1, keepdim=True)
 
                 if self.mode in ("single", "uniform"):
                     correction = scores.mean(dim=-1, keepdim=True)
