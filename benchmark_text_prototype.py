@@ -73,7 +73,7 @@ def run_worker(args):
     from PIL import Image
     from dataset import dataset_dict
     from method import AdaCLIP_Trainer
-    from method.text_prototype import DEFAULT_LOCAL_KERNEL_SIZE, prototype_baseline_signature
+    from method.text_prototype import prototype_baseline_signature, prototype_checkpoint_options
     from tools import setup_seed
 
     if not torch.cuda.is_available():
@@ -103,9 +103,7 @@ def run_worker(args):
         checkpoint = torch.load(checkpoint_path, map_location="cpu")
         if checkpoint["mode"] != args.worker_mode or checkpoint["baseline"] != signature:
             raise ValueError(f"Prototype mode/baseline configuration mismatch: {checkpoint_path}")
-        adapter = trainer.attach_text_prototypes(
-            args.worker_mode, checkpoint.get("local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE),
-        )
+        adapter = trainer.attach_text_prototypes(args.worker_mode, **prototype_checkpoint_options(checkpoint))
         adapter.load_state_dict(checkpoint["state_dict"], strict=True)
         if any(not torch.isfinite(value).all() for value in adapter.state_dict().values()):
             raise ValueError("Non-finite prototype checkpoint")

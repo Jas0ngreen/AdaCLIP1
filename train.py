@@ -16,7 +16,8 @@ from tools import write2csv, setup_paths, setup_seed, log_metrics, Logger
 from dataset import get_data
 from method import AdaCLIP_Trainer
 from method.text_prototype import (
-    DEFAULT_LOCAL_KERNEL_SIZE, LOCAL_KERNEL_SIZES, PROTOTYPE_MODES,
+    DEFAULT_LOCAL_KERNEL_SIZE, DEFAULT_LOCAL_RESIDUAL_COUNT, LOCAL_KERNEL_SIZES,
+    LOCAL_RESIDUAL_COUNTS, PROTOTYPE_MODES,
     prototype_baseline_signature, prototype_variant,
 )
 
@@ -56,7 +57,9 @@ def train_text_prototypes(model, args, run_dir, logger):
     model.requires_grad_(False)
     frozen = [(parameter, parameter._version) for parameter in model.parameters()]
     adapter = model.attach_text_prototypes(
-        args.prototype_mode, getattr(args, "prototype_local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE),
+        args.prototype_mode,
+        local_kernel_size=getattr(args, "prototype_local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE),
+        local_residual_count=getattr(args, "prototype_local_residual_count", DEFAULT_LOCAL_RESIDUAL_COUNT),
     )
     optimizer = torch.optim.AdamW(adapter.parameters(), lr=args.learning_rate, weight_decay=0.0)
     count = sum(parameter.numel() for parameter in adapter.parameters())
@@ -82,6 +85,7 @@ def train_text_prototypes(model, args, run_dir, logger):
     checkpoint = run_dir / "text_prototype_final.pth"
     torch.save({
         "mode": adapter.mode, "local_kernel_size": adapter.local_kernel_size,
+        "local_residual_count": adapter.local_residual_count,
         "baseline": signature, "state_dict": adapter.state_dict(),
     }, checkpoint)
     logger.info(f"Text prototype checkpoint: {checkpoint}")
@@ -111,7 +115,8 @@ def train(args):
     setup_seed(args.seed)
     prototype_mode = getattr(args, "prototype_mode", None)
     local_kernel_size = getattr(args, "prototype_local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE)
-    variant = prototype_variant(prototype_mode, local_kernel_size)
+    local_residual_count = getattr(args, "prototype_local_residual_count", DEFAULT_LOCAL_RESIDUAL_COUNT)
+    variant = prototype_variant(prototype_mode, local_kernel_size, local_residual_count)
     if prototype_mode:
         if args.fusion_mode != "add" or args.batch_size != 1 or args.static_warmup_epochs != 0:
             raise ValueError("Text prototype training requires add fusion, batch size 1 and no prompt warm-up")
@@ -393,6 +398,9 @@ if __name__ == '__main__':
     parser.add_argument("--prototype_local_kernel_size", type=int, choices=LOCAL_KERNEL_SIZES,
                         default=DEFAULT_LOCAL_KERNEL_SIZE,
                         help="Neighborhood size in patches for local prototype routing (default: 3)")
+    parser.add_argument("--prototype_local_residual_count", type=int, choices=LOCAL_RESIDUAL_COUNTS,
+                        default=DEFAULT_LOCAL_RESIDUAL_COUNT,
+                        help="Number of learnable residual directions in local mode (default: 3)")
     parser.add_argument("--prototype_normal_weight", type=float, default=0.0,
                         help="Weight of the source normal-pixel one-sided penalty")
 

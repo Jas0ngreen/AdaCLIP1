@@ -225,7 +225,7 @@ def main():
         raise RuntimeError("HSF diagnostics require the CUDA evaluation environment")
 
     from method import AdaCLIP_Trainer
-    from method.text_prototype import DEFAULT_LOCAL_KERNEL_SIZE, prototype_baseline_signature
+    from method.text_prototype import prototype_baseline_signature, prototype_checkpoint_options
     from tools import setup_seed
 
     signature = prototype_baseline_signature(args)
@@ -256,9 +256,7 @@ def main():
     trainer.load(args.ckt_path, require_complete=True)
     adapters = {}
     for mode, checkpoint in checkpoints.items():
-        adapter = trainer.attach_text_prototypes(
-            mode, checkpoint.get("local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE),
-        )
+        adapter = trainer.attach_text_prototypes(mode, **prototype_checkpoint_options(checkpoint))
         adapter.load_state_dict(checkpoint["state_dict"], strict=True)
         adapters[mode] = adapter.eval().requires_grad_(False)
     trainer.clip_model.text_prototype_adapter = None

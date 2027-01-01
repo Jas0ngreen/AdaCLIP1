@@ -9,33 +9,54 @@ from torch.nn import functional as F
 PROTOTYPE_MODES = ("single", "uniform", "image", "patch", "local")
 DEFAULT_LOCAL_KERNEL_SIZE = 3
 LOCAL_KERNEL_SIZES = (3, 5, 7)
+DEFAULT_LOCAL_RESIDUAL_COUNT = 3
+LOCAL_RESIDUAL_COUNTS = (1, 3)
 
 
-def validate_local_kernel_size(mode, local_kernel_size):
+def validate_local_prototype_options(mode, local_kernel_size, local_residual_count):
     if type(local_kernel_size) is not int or local_kernel_size not in LOCAL_KERNEL_SIZES:
         raise ValueError(f"Local prototype kernel size must be one of {LOCAL_KERNEL_SIZES}")
     if local_kernel_size != DEFAULT_LOCAL_KERNEL_SIZE and mode != "local":
         raise ValueError("--prototype_local_kernel_size requires --prototype_mode local")
+    if type(local_residual_count) is not int or local_residual_count not in LOCAL_RESIDUAL_COUNTS:
+        raise ValueError(f"Local prototype residual count must be one of {LOCAL_RESIDUAL_COUNTS}")
+    if local_residual_count != DEFAULT_LOCAL_RESIDUAL_COUNT and mode != "local":
+        raise ValueError("--prototype_local_residual_count requires --prototype_mode local")
 
 
-def prototype_variant(mode, local_kernel_size):
-    validate_local_kernel_size(mode, local_kernel_size)
-    if local_kernel_size == DEFAULT_LOCAL_KERNEL_SIZE:
-        return mode
-    return f"{mode}_k{local_kernel_size}"
+def prototype_variant(mode, local_kernel_size, local_residual_count=DEFAULT_LOCAL_RESIDUAL_COUNT):
+    validate_local_prototype_options(mode, local_kernel_size, local_residual_count)
+    variant = mode
+    if local_kernel_size != DEFAULT_LOCAL_KERNEL_SIZE:
+        variant = f"{variant}_k{local_kernel_size}"
+    if local_residual_count != DEFAULT_LOCAL_RESIDUAL_COUNT:
+        variant = f"{variant}_r{local_residual_count}"
+    return variant
+
+
+def prototype_checkpoint_options(checkpoint):
+    return {
+        "local_kernel_size": checkpoint.get("local_kernel_size", DEFAULT_LOCAL_KERNEL_SIZE),
+        "local_residual_count": checkpoint.get("local_residual_count", DEFAULT_LOCAL_RESIDUAL_COUNT),
+    }
 
 
 class TextPrototypeAdapter(nn.Module):
     """Apply spatially routed residuals to the abnormal text match."""
 
-    def __init__(self, dimension, mode, local_kernel_size=DEFAULT_LOCAL_KERNEL_SIZE):
+    def __init__(self, dimension, mode, local_kernel_size=DEFAULT_LOCAL_KERNEL_SIZE,
+                 local_residual_count=DEFAULT_LOCAL_RESIDUAL_COUNT):
         super().__init__()
         if mode not in PROTOTYPE_MODES:
             raise ValueError(f"Unknown prototype mode: {mode}")
-        validate_local_kernel_size(mode, local_kernel_size)
+        validate_local_prototype_options(mode, local_kernel_size, local_residual_count)
         self.mode = mode
         self.local_kernel_size = local_kernel_size
-        count = 1 if mode == "single" else 3
+        self.local_residual_count = local_residual_count
+        if mode == "local":
+            count = local_residual_count
+        else:
+            count = 1 if mode == "single" else 3
         self.down = nn.ModuleList(nn.Linear(dimension, 8, bias=False) for _ in range(count))
         self.up = nn.ModuleList(nn.Linear(8, dimension, bias=False) for _ in range(count))
         for layer in self.up:

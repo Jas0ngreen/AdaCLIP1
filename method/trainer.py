@@ -9,7 +9,7 @@ from tools import visualization, calculate_metric, calculate_average_metric
 from tools.gate_equivalence import _rng_state, _restore_rng
 from .adaclip import *
 from .custom_clip import create_model_and_transforms
-from .text_prototype import DEFAULT_LOCAL_KERNEL_SIZE, TextPrototypeAdapter
+from .text_prototype import DEFAULT_LOCAL_KERNEL_SIZE, DEFAULT_LOCAL_RESIDUAL_COUNT, TextPrototypeAdapter
 
 
 class AdaCLIP_Trainer(nn.Module):
@@ -216,10 +216,11 @@ class AdaCLIP_Trainer(nn.Module):
             raise RuntimeError("Baseline checkpoint was not copied exactly")
         return len(expected)
 
-    def attach_text_prototypes(self, mode, local_kernel_size=DEFAULT_LOCAL_KERNEL_SIZE):
+    def attach_text_prototypes(self, mode, local_kernel_size=DEFAULT_LOCAL_KERNEL_SIZE,
+                               local_residual_count=DEFAULT_LOCAL_RESIDUAL_COUNT):
         # Keep data order and evaluation RNG independent of the number of adapters.
         with torch.random.fork_rng(devices=[]):
-            adapter = TextPrototypeAdapter(self.output_dim, mode, local_kernel_size)
+            adapter = TextPrototypeAdapter(self.output_dim, mode, local_kernel_size, local_residual_count)
         self.clip_model.text_prototype_adapter = adapter.to(self.device)
         return self.clip_model.text_prototype_adapter
 
